@@ -38,6 +38,30 @@ void Allow(InstanceFirewallParams& params, const char* ip, const char* port = "7
     ASSERT_TRUE(params.mOutput.PushBack({ip, port, proto, params.mIP}).IsNone());
 }
 
+void Publish(InstanceFirewallParams& params, uint16_t hostPort, uint16_t containerPort, const char* proto = "tcp")
+{
+    PublishedPort port;
+
+    port.mHostPort      = hostPort;
+    port.mContainerPort = containerPort;
+    port.mProtocol      = proto;
+
+    ASSERT_TRUE(params.mPublished.PushBack(port).IsNone());
+}
+
+size_t CountJumps(const aos::sm::networkmanager::tests::FirewallBackend& backend, const char* chain, const char* target)
+{
+    const auto it = backend.mState.mChains.find(chain);
+
+    if (it == backend.mState.mChains.end()) {
+        return 0;
+    }
+
+    return std::count_if(it->second.begin(), it->second.end(), [target](const auto& entry) {
+        return entry.mRule.mAction == FWActionEnum::eJump && entry.mRule.mJumpTarget == target;
+    });
+}
+
 } // namespace
 
 /***********************************************************************************************************************
@@ -557,4 +581,154 @@ TEST_F(FirewallTest, BatchRevertListsEachDispatchChainOnceAndKeepsOtherInstances
     ASSERT_TRUE(mFirewall.RemoveInstance("existing").IsNone());
 
     EXPECT_EQ(mBackend.mLists, lists + 3);
+}
+
+TEST_F(FirewallTest, PublishedPortsAddDNATAndHairpinChainsAndRemoveThem)
+{
+    Publish(mA, 8080, 80);
+    Publish(mA, 5353, 53, "udp");
+    ASSERT_TRUE(mFirewall.AddInstance("a", mA).IsNone());
+
+    ASSERT_EQ(mBackend.mState.mChains.count("pub_in_a"), 1U);
+    ASSERT_EQ(mBackend.mState.mChains.count("pub_out_a"), 1U);
+    EXPECT_EQ(mBackend.mState.mChains.at("pub_in_a").size(), 2U);
+    EXPECT_EQ(mBackend.mState.mChains.at("pub_out_a").size(), 2U);
+    EXPECT_EQ(CountJumps(mBackend, "prerouting", "pub_in_a"), 1U);
+    EXPECT_EQ(CountJumps(mBackend, "postrouting", "pub_out_a"), 1U);
+
+    const auto& dnat = mBackend.mState.mChains.at("pub_in_a").front().mRule;
+
+    EXPECT_EQ(dnat.mAction, FWActionEnum::eDNAT);
+    EXPECT_EQ(dnat.mDNATAddr, mA.mIP.CStr());
+    EXPECT_EQ(dnat.mDNATPort, 80);
+    EXPECT_TRUE(dnat.mDstLocal);
+
+    ASSERT_TRUE(mFirewall.RemoveInstance("a").IsNone());
+
+    EXPECT_EQ(mBackend.mState.mChains.count("pub_in_a"), 0U);
+    EXPECT_EQ(mBackend.mState.mChains.count("pub_out_a"), 0U);
+    EXPECT_EQ(CountJumps(mBackend, "prerouting", "pub_in_a"), 0U);
+    EXPECT_EQ(CountJumps(mBackend, "postrouting", "pub_out_a"), 0U);
+    EXPECT_EQ(mBackend.mState.mChains.count("instance_a"), 0U);
+}
+
+TEST_F(FirewallTest, PublishedPortsKeepInstanceDispatchHandles)
+{
+    Publish(mA, 8080, 80);
+    Expose(mB);
+    Allow(mA, mB.mIP.CStr());
+    AddPair();
+
+    EXPECT_TRUE(mBackend.Accepts(mPacket));
+
+    // Removal deletes the dispatch rules by their cached handles; wrong
+    // handles make the transaction fail.
+    ASSERT_TRUE(mFirewall.RemoveInstance("a").IsNone());
+    ASSERT_TRUE(mFirewall.RemoveInstance("b").IsNone());
+
+    EXPECT_FALSE(mBackend.Accepts(mPacket));
+    EXPECT_EQ(mBackend.mState.mChains.at("ingress").size(), 0U);
+    EXPECT_EQ(mBackend.mState.mChains.at("egress").size(), 0U);
+    EXPECT_EQ(mBackend.mState.mChains.at("accepted").size(), 0U);
+}
+
+TEST_F(FirewallTest, UpdateInstanceRebuildsPublishedChains)
+{
+    Publish(mA, 8080, 80);
+    ASSERT_TRUE(mFirewall.AddInstance("a", mA).IsNone());
+
+    mA.mPublished.Clear();
+    Publish(mA, 9090, 90);
+    Publish(mA, 9091, 91);
+    ASSERT_TRUE(mFirewall.UpdateInstance("a", mA).IsNone());
+
+    EXPECT_EQ(mBackend.mState.mChains.at("pub_in_a").size(), 2U);
+    EXPECT_EQ(mBackend.mState.mChains.at("pub_in_a").front().mRule.mDNATPort, 90);
+    EXPECT_EQ(CountJumps(mBackend, "prerouting", "pub_in_a"), 1U);
+
+    mA.mPublished.Clear();
+    ASSERT_TRUE(mFirewall.UpdateInstance("a", mA).IsNone());
+
+    EXPECT_EQ(mBackend.mState.mChains.count("pub_in_a"), 0U);
+    EXPECT_EQ(CountJumps(mBackend, "prerouting", "pub_in_a"), 0U);
+    ASSERT_TRUE(mFirewall.RemoveInstance("a").IsNone());
+}
+
+TEST_F(FirewallTest, RestartAdoptsPublishedChainsOfKnownInstancesOnly)
+{
+    Publish(mA, 8080, 80);
+    Publish(mB, 8081, 81);
+    AddPair();
+
+    Firewall restarted;
+
+    ASSERT_TRUE(restarted.Init(mBackend).IsNone());
+    ASSERT_TRUE(restarted.Start().IsNone());
+
+    // Without RemoveOrphans the published chains stay and are removable.
+    ASSERT_TRUE(restarted.RemoveInstance("a").IsNone());
+
+    EXPECT_EQ(mBackend.mState.mChains.count("pub_in_a"), 0U);
+    EXPECT_EQ(mBackend.mState.mChains.count("pub_in_b"), 1U);
+}
+
+TEST_F(FirewallTest, BatchRevertRemovesPublishedChains)
+{
+    ASSERT_TRUE(mFirewall.BeginBatch().IsNone());
+    Publish(mA, 8080, 80);
+    AddPair();
+    ASSERT_TRUE(mFirewall.FlushBatch().IsNone());
+
+    ASSERT_EQ(mBackend.mState.mChains.count("pub_in_a"), 1U);
+
+    ASSERT_TRUE(mFirewall.Revert().IsNone());
+
+    EXPECT_EQ(mBackend.mState.mChains.count("pub_in_a"), 0U);
+    EXPECT_EQ(mBackend.mState.mChains.count("pub_out_a"), 0U);
+    EXPECT_EQ(CountJumps(mBackend, "prerouting", "pub_in_a"), 0U);
+    EXPECT_EQ(CountJumps(mBackend, "postrouting", "pub_out_a"), 0U);
+    EXPECT_EQ(mBackend.mState.mChains.count("instance_a"), 0U);
+}
+
+TEST_F(FirewallTest, BatchFlushRecordsPublishedJumpsForRemoval)
+{
+    ASSERT_TRUE(mFirewall.BeginBatch().IsNone());
+    Publish(mA, 8080, 80);
+    AddPair();
+    ASSERT_TRUE(mFirewall.FlushBatch().IsNone());
+
+    const auto lists = mBackend.mLists;
+
+    ASSERT_TRUE(mFirewall.RemoveInstance("a").IsNone());
+
+    EXPECT_EQ(mBackend.mLists, lists);
+    EXPECT_EQ(mBackend.mState.mChains.count("pub_in_a"), 0U);
+    EXPECT_EQ(CountJumps(mBackend, "prerouting", "pub_in_a"), 0U);
+}
+
+TEST_F(FirewallTest, RemoveOrphansReapsPublishedChainsOfUnknownInstances)
+{
+    Publish(mA, 8080, 80);
+    Publish(mB, 8081, 81);
+    AddPair();
+
+    Firewall restarted;
+
+    ASSERT_TRUE(restarted.Init(mBackend).IsNone());
+    ASSERT_TRUE(restarted.Start().IsNone());
+
+    StaticArray<StaticString<cIDLen>, 1> known;
+    StaticArray<MasqueradeParams, 1>     masquerades;
+
+    ASSERT_TRUE(known.PushBack("a").IsNone());
+    ASSERT_TRUE(restarted.RemoveOrphans(known, masquerades).IsNone());
+
+    EXPECT_EQ(mBackend.mState.mChains.count("pub_in_a"), 1U);
+    EXPECT_EQ(mBackend.mState.mChains.count("pub_in_b"), 0U);
+    EXPECT_EQ(CountJumps(mBackend, "prerouting", "pub_in_b"), 0U);
+
+    // An instance with the reaped ID comes back without published ports.
+    ASSERT_TRUE(restarted.RemoveInstance("b").IsNone());
+    ASSERT_TRUE(restarted.AddInstance("b", MakeParams("172.17.0.3", "172.17.0.0/16")).IsNone());
+    ASSERT_TRUE(restarted.RemoveInstance("b").IsNone());
 }

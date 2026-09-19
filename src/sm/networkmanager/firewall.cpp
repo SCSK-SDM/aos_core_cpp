@@ -121,6 +121,23 @@ Error AppendInstanceRules(nftables::FWTxnItf& txn, const std::string& table, con
             }
         }
 
+        // A published port is reachable from anywhere by definition: let the
+        // container port the DNAT rule points at through, like an input entry.
+        // The verdict is "return" (accepted by the "accepted" dispatch chain),
+        // as for the input entries above.
+        for (const auto& pub : params.mPublished) {
+            nftables::FWRule r {};
+
+            r.mDstAddr = instanceIP;
+            r.mProto   = pub.mProtocol.IsEmpty() ? "tcp" : pub.mProtocol.CStr();
+            r.mDstPort = pub.mContainerPort;
+            r.mAction  = nftables::FWActionEnum::eReturn;
+
+            if (auto err = txn.AddRule(table, chain, r); !err.IsNone()) {
+                return AOS_ERROR_WRAP(err);
+            }
+        }
+
     } else {
         for (const auto& out : params.mOutput) {
             common::utils::PortRange range {};
@@ -200,7 +217,17 @@ Error Firewall::Init(nftables::FWBackendItf& backend)
 
 std::string Firewall::ChainName(const String& instanceID)
 {
-    std::string name {cInstanceChainPrefix};
+    return ChainName(cInstanceChainPrefix, instanceID);
+}
+
+bool Firewall::IsPublishedChain(const std::string& chain)
+{
+    return chain.rfind(cPublishedInPrefix, 0) == 0 || chain.rfind(cPublishedOutPrefix, 0) == 0;
+}
+
+std::string Firewall::ChainName(const char* prefix, const String& instanceID)
+{
+    std::string name {prefix};
 
     name.reserve(name.size() + instanceID.Size());
 
@@ -235,10 +262,32 @@ Error Firewall::Start()
         }
     }
 
+    // The OS-provisioned skeleton (aos.nft) has no prerouting chain: published
+    // ports need one, and "add chain" is idempotent for an existing base chain.
+    if (auto err = EnsurePreroutingChain(); !err.IsNone()) {
+        return AOS_ERROR_WRAP(err);
+    }
+
+    // Adopt the published jumps of a previous SM lifetime so RemoveInstance and
+    // UpdateInstance find them without listing; RemoveOrphans reaps the ones
+    // of unknown instances.
+    std::vector<nftables::FWListedRule> publishedJumps;
+
+    for (const auto* baseChain : {cPreroutingChain, cPostroutingChain}) {
+        if (auto err = ListPublishedJumps(baseChain, publishedJumps); !err.IsNone()) {
+            return AOS_ERROR_WRAP(err);
+        }
+    }
+
     {
         std::lock_guard lock {mBatchMutex};
 
         mInstanceJumps.clear();
+        mPublishedJumps.clear();
+
+        for (const auto& r : publishedJumps) {
+            mPublishedJumps[r.mRule.mJumpTarget] = r.mHandle;
+        }
     }
 
     mMasqueradeRules.clear();
@@ -304,11 +353,24 @@ Error Firewall::RemoveOrphans(
         masqueradeHandles.push_back(r.mHandle);
     }
 
-    if (orphanChains.empty() && masqueradeHandles.empty()) {
-        return ErrorEnum::eNone;
+    std::set<std::string> keepPublished;
+
+    for (const auto& instanceID : knownInstanceIDs) {
+        keepPublished.emplace(ChainName(cPublishedInPrefix, instanceID));
+        keepPublished.emplace(ChainName(cPublishedOutPrefix, instanceID));
     }
 
     auto txn = mBackend->NewTxn();
+
+    bool publishedChanged = false;
+
+    if (auto err = ReapPublishedChains(*txn, &keepPublished, publishedChanged); !err.IsNone()) {
+        return AOS_ERROR_WRAP(err);
+    }
+
+    if (orphanChains.empty() && masqueradeHandles.empty() && !publishedChanged) {
+        return ErrorEnum::eNone;
+    }
 
     for (const auto& chain : orphanChains) {
         std::vector<nftables::FWRuleHandle> handles;
@@ -343,6 +405,7 @@ Error Firewall::Stop()
             std::lock_guard lock {mBatchMutex};
 
             mInstanceJumps.clear();
+            mPublishedJumps.clear();
         }
 
         mMasqueradeRules.clear();
@@ -358,6 +421,7 @@ Error Firewall::Stop()
         std::lock_guard lock {mBatchMutex};
 
         mInstanceJumps.clear();
+        mPublishedJumps.clear();
     }
 
     mMasqueradeRules.clear();
@@ -375,6 +439,8 @@ Error Firewall::CreateSkeleton()
         cForwardPriority, nftables::FWActionEnum::eDrop});
     txn.AddBaseChain({mTable, cPostroutingChain, nftables::FWChainTypeEnum::eNAT, nftables::FWHookEnum::ePostrouting,
         cNATPriority, nftables::FWActionEnum::eAccept});
+    txn.AddBaseChain({mTable, cPreroutingChain, nftables::FWChainTypeEnum::eNAT, nftables::FWHookEnum::ePrerouting,
+        cDNATPriority, nftables::FWActionEnum::eAccept});
 
     for (const auto* chain : {cEgressChain, cIngressChain, cAcceptedChain}) {
         txn.AddChain({mTable, chain});
@@ -438,11 +504,17 @@ Error Firewall::ReconcileArtifacts(const std::vector<nftables::FWListedRule>& fo
         }
     }
 
-    if (instanceChains.empty() && masqueradeHandles.empty()) {
-        return ErrorEnum::eNone;
+    auto txn = mBackend->NewTxn();
+
+    bool publishedChanged = false;
+
+    if (auto err = ReapPublishedChains(*txn, nullptr, publishedChanged); !err.IsNone()) {
+        return AOS_ERROR_WRAP(err);
     }
 
-    auto txn = mBackend->NewTxn();
+    if (instanceChains.empty() && masqueradeHandles.empty() && !publishedChanged) {
+        return ErrorEnum::eNone;
+    }
 
     for (const auto& chain : instanceChains) {
         std::vector<nftables::FWRuleHandle> handles;
@@ -463,6 +535,205 @@ Error Firewall::ReconcileArtifacts(const std::vector<nftables::FWListedRule>& fo
     return txn->Commit();
 }
 
+Error Firewall::EnsurePreroutingChain()
+{
+    // Already there (a previous SM lifetime): a restart must not rewrite rules.
+    if (std::vector<nftables::FWListedRule> rules; mBackend->ListChainRules(mTable, cPreroutingChain, rules).IsNone()) {
+        return ErrorEnum::eNone;
+    }
+
+    auto txn = mBackend->NewTxn();
+
+    txn->AddBaseChain({mTable, cPreroutingChain, nftables::FWChainTypeEnum::eNAT, nftables::FWHookEnum::ePrerouting,
+        cDNATPriority, nftables::FWActionEnum::eAccept});
+
+    return txn->Commit();
+}
+
+Error Firewall::ListPublishedJumps(const std::string& baseChain, std::vector<nftables::FWListedRule>& jumps)
+{
+    std::vector<nftables::FWListedRule> rules;
+
+    // A missing base chain (older skeleton, or nothing published yet) simply
+    // means there are no jumps.
+    if (auto err = mBackend->ListChainRules(mTable, baseChain, rules); !err.IsNone()) {
+        return ErrorEnum::eNone;
+    }
+
+    for (auto& r : rules) {
+        if (r.mRule.mAction == nftables::FWActionEnum::eJump && IsPublishedChain(r.mRule.mJumpTarget)) {
+            jumps.push_back(std::move(r));
+        }
+    }
+
+    return ErrorEnum::eNone;
+}
+
+Error Firewall::ReapPublishedChains(nftables::FWTxnItf& txn, const std::set<std::string>* keepChains, bool& changed)
+{
+    changed = false;
+
+    for (const auto* baseChain : {cPreroutingChain, cPostroutingChain}) {
+        std::vector<nftables::FWListedRule> jumps;
+
+        if (auto err = ListPublishedJumps(baseChain, jumps); !err.IsNone()) {
+            return AOS_ERROR_WRAP(err);
+        }
+
+        for (const auto& r : jumps) {
+            if (keepChains != nullptr && keepChains->count(r.mRule.mJumpTarget) != 0) {
+                // Chain of a known instance left by a previous SM lifetime: adopt it.
+                std::lock_guard lock {mBatchMutex};
+
+                mPublishedJumps[r.mRule.mJumpTarget] = r.mHandle;
+
+                continue;
+            }
+
+            txn.DeleteRuleByHandle(mTable, baseChain, r.mHandle);
+            txn.FlushChain(mTable, r.mRule.mJumpTarget);
+            txn.DeleteChain(mTable, r.mRule.mJumpTarget);
+
+            {
+                std::lock_guard lock {mBatchMutex};
+
+                mPublishedJumps.erase(r.mRule.mJumpTarget);
+            }
+
+            changed = true;
+        }
+    }
+
+    return ErrorEnum::eNone;
+}
+
+Error Firewall::AppendPublishedChains(
+    nftables::FWTxnItf& txn, const String& instanceID, const InstanceFirewallParams& params)
+{
+    if (params.mPublished.IsEmpty()) {
+        return ErrorEnum::eNone;
+    }
+
+    const std::string instanceIP {params.mIP.CStr()};
+    const auto        chainIn  = ChainName(cPublishedInPrefix, instanceID);
+    const auto        chainOut = ChainName(cPublishedOutPrefix, instanceID);
+
+    txn.AddChain({mTable, chainIn});
+    txn.AddChain({mTable, chainOut});
+
+    for (const auto& pub : params.mPublished) {
+        if (pub.mHostPort == 0 || pub.mContainerPort == 0) {
+            return AOS_ERROR_WRAP(Error(ErrorEnum::eInvalidArgument, "published port requires host and container port"));
+        }
+
+        const std::string proto = pub.mProtocol.IsEmpty() ? "tcp" : pub.mProtocol.CStr();
+
+        if (proto != "tcp" && proto != "udp") {
+            return AOS_ERROR_WRAP(Error(ErrorEnum::eInvalidArgument, "unsupported protocol"));
+        }
+
+        // prerouting: host port -> instance port. Without a host IP the port is
+        // published on every local address; "fib daddr type local" keeps
+        // transit traffic (instances talking to the outside on that port) out.
+        nftables::FWRule dnat {};
+
+        if (!pub.mHostIP.IsEmpty()) {
+            dnat.mDstAddr = pub.mHostIP.CStr();
+        } else {
+            dnat.mDstLocal = true;
+        }
+
+        dnat.mProto    = proto;
+        dnat.mDstPort  = pub.mHostPort;
+        dnat.mAction   = nftables::FWActionEnum::eDNAT;
+        dnat.mDNATAddr = instanceIP;
+        dnat.mDNATPort = pub.mContainerPort;
+
+        if (auto err = txn.AddRule(mTable, chainIn, dnat); !err.IsNone()) {
+            return AOS_ERROR_WRAP(err);
+        }
+
+        // postrouting hairpin: a client on the same bridge reaching the
+        // published port gets DNATed back into its own subnet; without SNAT
+        // the reply would bypass the host and the connection would not match.
+        if (!params.mSubnet.IsEmpty()) {
+            nftables::FWRule hairpin {};
+
+            hairpin.mSrcAddr = params.mSubnet.CStr();
+            hairpin.mDstAddr = instanceIP;
+            hairpin.mProto   = proto;
+            hairpin.mDstPort = pub.mContainerPort;
+            hairpin.mAction  = nftables::FWActionEnum::eMasquerade;
+
+            if (auto err = txn.AddRule(mTable, chainOut, hairpin); !err.IsNone()) {
+                return AOS_ERROR_WRAP(err);
+            }
+        }
+    }
+
+    // The jumps carry no address match: FlushBatch() keys the instance
+    // dispatch handles by address, so they must not look like dispatch rules.
+    nftables::FWRule jumpIn {};
+    jumpIn.mAction     = nftables::FWActionEnum::eJump;
+    jumpIn.mJumpTarget = chainIn;
+
+    if (auto err = txn.AddRule(mTable, cPreroutingChain, jumpIn); !err.IsNone()) {
+        return AOS_ERROR_WRAP(err);
+    }
+
+    nftables::FWRule jumpOut {};
+    jumpOut.mAction     = nftables::FWActionEnum::eJump;
+    jumpOut.mJumpTarget = chainOut;
+
+    if (auto err = txn.AddRule(mTable, cPostroutingChain, jumpOut); !err.IsNone()) {
+        return AOS_ERROR_WRAP(err);
+    }
+
+    return ErrorEnum::eNone;
+}
+
+// Caller holds mBatchMutex.
+Error Firewall::DeletePublishedChains(nftables::FWTxnItf& txn, const String& instanceID, bool& queued)
+{
+    queued = false;
+
+    // mPublishedJumps is complete once Start() has adopted the jumps of a
+    // previous SM lifetime and every commit has recorded its new jumps, so no
+    // listing is needed here (like the instance dispatch handles).
+    const std::pair<const char*, std::string> chains[] = {
+        {cPreroutingChain, ChainName(cPublishedInPrefix, instanceID)},
+        {cPostroutingChain, ChainName(cPublishedOutPrefix, instanceID)},
+    };
+
+    for (const auto& [baseChain, chain] : chains) {
+        auto it = mPublishedJumps.find(chain);
+
+        if (it == mPublishedJumps.end()) {
+            continue;
+        }
+
+        txn.DeleteRuleByHandle(mTable, baseChain, it->second);
+        txn.FlushChain(mTable, chain);
+        txn.DeleteChain(mTable, chain);
+
+        mPublishedJumps.erase(it);
+
+        queued = true;
+    }
+
+    return ErrorEnum::eNone;
+}
+
+// Caller holds mBatchMutex.
+void Firewall::RecordPublishedJumps(const std::vector<nftables::FWListedRule>& added)
+{
+    for (const auto& r : added) {
+        if (r.mRule.mAction == nftables::FWActionEnum::eJump && IsPublishedChain(r.mRule.mJumpTarget)) {
+            mPublishedJumps[r.mRule.mJumpTarget] = r.mHandle;
+        }
+    }
+}
+
 Error Firewall::AddInstance(const String& instanceID, const InstanceFirewallParams& params)
 {
     LOG_DBG() << "Add firewall instance" << Log::Field("instanceID", instanceID);
@@ -480,11 +751,20 @@ Error Firewall::AddInstance(const String& instanceID, const InstanceFirewallPara
         std::lock_guard lock {mBatchMutex};
 
         if (mBatchMode && mBatchTxn) {
+            if (auto err = AppendPublishedChains(*mBatchTxn, instanceID, params); !err.IsNone()) {
+                return AOS_ERROR_WRAP(err);
+            }
+
             if (auto err = AppendInstanceChain(*mBatchTxn, chain, params); !err.IsNone()) {
                 return AOS_ERROR_WRAP(err);
             }
 
             mBatchChains.insert(chain);
+
+            if (!params.mPublished.IsEmpty()) {
+                mBatchPublishedChains.insert(ChainName(cPublishedInPrefix, instanceID));
+                mBatchPublishedChains.insert(ChainName(cPublishedOutPrefix, instanceID));
+            }
 
             return ErrorEnum::eNone;
         }
@@ -492,20 +772,41 @@ Error Firewall::AddInstance(const String& instanceID, const InstanceFirewallPara
 
     auto txn = mBackend->NewTxn();
 
+    // Published chains go first: the instance dispatch handles are the last
+    // cNumInstanceHandles rules of the transaction.
+    if (auto err = AppendPublishedChains(*txn, instanceID, params); !err.IsNone()) {
+        return AOS_ERROR_WRAP(err);
+    }
+
     if (auto err = AppendInstanceChain(*txn, chain, params); !err.IsNone()) {
         return AOS_ERROR_WRAP(err);
     }
 
-    std::vector<nftables::FWRuleHandle> handles;
+    std::vector<nftables::FWListedRule> added;
 
-    if (auto err = txn->Commit(handles); !err.IsNone()) {
+    if (auto err = txn->Commit(added); !err.IsNone()) {
         return AOS_ERROR_WRAP(err);
     }
 
-    if (handles.size() >= cNumInstanceHandles) {
+    // Commit() lists the added rules per chain, not in transaction order. Handles
+    // grow in transaction order, and the instance dispatch rules are the last
+    // cNumInstanceHandles rules of the transaction.
+    std::sort(added.begin(), added.end(), [](const auto& lhs, const auto& rhs) { return lhs.mHandle < rhs.mHandle; });
+
+    {
         std::lock_guard lock {mBatchMutex};
 
-        mInstanceJumps[chain] = {handles.end() - cNumInstanceHandles, handles.end()};
+        if (added.size() >= cNumInstanceHandles) {
+            auto& handles = mInstanceJumps[chain];
+
+            handles.clear();
+
+            for (auto it = added.end() - cNumInstanceHandles; it != added.end(); ++it) {
+                handles.push_back(it->mHandle);
+            }
+        }
+
+        RecordPublishedJumps(added);
     }
 
     return ErrorEnum::eNone;
@@ -655,25 +956,44 @@ Error Firewall::RemoveInstance(const String& instanceID)
         if (auto err = FindInstanceRules(chain, jumpHandles); !err.IsNone()) {
             return AOS_ERROR_WRAP(err);
         }
-
-        if (jumpHandles.empty()) {
-            return ErrorEnum::eNone;
-        }
     }
 
+    // Published chains are removed even when the instance chain is already
+    // gone, so a half-removed instance does not keep its ports published.
     {
         std::lock_guard lock {mBatchMutex};
 
         if (mBatchMode && mBatchTxn) {
-            DeleteInstanceChain(*mBatchTxn, chain, jumpHandles);
+            if (!jumpHandles.empty()) {
+                DeleteInstanceChain(*mBatchTxn, chain, jumpHandles);
+            }
 
-            return ErrorEnum::eNone;
+            bool queued {};
+
+            return DeletePublishedChains(*mBatchTxn, instanceID, queued);
         }
     }
 
     auto txn = mBackend->NewTxn();
 
-    DeleteInstanceChain(*txn, chain, jumpHandles);
+    if (!jumpHandles.empty()) {
+        DeleteInstanceChain(*txn, chain, jumpHandles);
+    }
+
+    bool publishedQueued {};
+
+    {
+        std::lock_guard lock {mBatchMutex};
+
+        if (auto err = DeletePublishedChains(*txn, instanceID, publishedQueued); !err.IsNone()) {
+            return AOS_ERROR_WRAP(err);
+        }
+    }
+
+    // Already removed: nothing to commit.
+    if (jumpHandles.empty() && !publishedQueued) {
+        return ErrorEnum::eNone;
+    }
 
     if (auto err = txn->Commit(); !err.IsNone()) {
         return AOS_ERROR_WRAP(err);
@@ -691,6 +1011,7 @@ Error Firewall::BeginBatch()
     mBatchTxn = mBackend->NewTxn();
 
     mBatchChains.clear();
+    mBatchPublishedChains.clear();
     mAppliedHandles.clear();
 
     mBatchMode = true;
@@ -723,9 +1044,12 @@ Error Firewall::FlushBatch()
 
     if (!err.IsNone()) {
         mBatchChains.clear();
+        mBatchPublishedChains.clear();
 
         return AOS_ERROR_WRAP(err);
     }
+
+    RecordPublishedJumps(added);
 
     std::unordered_map<std::string, std::string> chainsByIP;
 
@@ -772,6 +1096,7 @@ Error Firewall::AbortBatch()
     mBatchTxn.reset();
 
     mBatchChains.clear();
+    mBatchPublishedChains.clear();
     mAppliedHandles.clear();
 
     return ErrorEnum::eNone;
@@ -782,23 +1107,30 @@ Error Firewall::Revert()
     LOG_DBG() << "Revert firewall batch";
 
     std::set<std::string>            chains;
+    std::set<std::string>            publishedChains;
     std::set<nftables::FWRuleHandle> handles;
 
     {
         std::lock_guard lock {mBatchMutex};
 
-        chains  = std::move(mBatchChains);
-        handles = std::move(mAppliedHandles);
+        chains          = std::move(mBatchChains);
+        publishedChains = std::move(mBatchPublishedChains);
+        handles         = std::move(mAppliedHandles);
 
         mBatchChains.clear();
+        mBatchPublishedChains.clear();
         mAppliedHandles.clear();
 
         for (const auto& chain : chains) {
             mInstanceJumps.erase(chain);
         }
+
+        for (const auto& chain : publishedChains) {
+            mPublishedJumps.erase(chain);
+        }
     }
 
-    if (chains.empty() && handles.empty()) {
+    if (chains.empty() && publishedChains.empty() && handles.empty()) {
         return ErrorEnum::eNone;
     }
 
@@ -829,11 +1161,36 @@ Error Firewall::Revert()
         }
     }
 
+    // Published jumps carry no address match, so only batches that published
+    // ports have any in the NAT base chains.
+    for (const auto* baseChain : {cPreroutingChain, cPostroutingChain}) {
+        if (publishedChains.empty()) {
+            break;
+        }
+
+        std::vector<nftables::FWListedRule> jumps;
+
+        if (auto err = ListPublishedJumps(baseChain, jumps); !err.IsNone()) {
+            return AOS_ERROR_WRAP(err);
+        }
+
+        for (const auto& entry : jumps) {
+            if (publishedChains.count(entry.mRule.mJumpTarget) != 0 || handles.count(entry.mHandle) != 0) {
+                txn->DeleteRuleByHandle(mTable, baseChain, entry.mHandle);
+            }
+        }
+    }
+
     for (const auto& chain : chains) {
         for (const auto& instanceChain : {chain, chain + "_out"}) {
             txn->FlushChain(mTable, instanceChain);
             txn->DeleteChain(mTable, instanceChain);
         }
+    }
+
+    for (const auto& chain : publishedChains) {
+        txn->FlushChain(mTable, chain);
+        txn->DeleteChain(mTable, chain);
     }
 
     if (auto err = txn->Commit(); !err.IsNone()) {
@@ -867,20 +1224,53 @@ Error Firewall::UpdateInstance(const String& instanceID, const InstanceFirewallP
 
     DeleteInstanceChain(*txn, chain, oldHandles);
 
+    // Published chains are rebuilt from scratch: the set of ports or the
+    // instance IP may have changed.
+    {
+        std::lock_guard lock {mBatchMutex};
+
+        bool queued {};
+
+        if (auto err = DeletePublishedChains(*txn, instanceID, queued); !err.IsNone()) {
+            return AOS_ERROR_WRAP(err);
+        }
+    }
+
+    // Published chains go first: the instance dispatch handles are the last
+    // cNumInstanceHandles rules of the transaction.
+    if (auto err = AppendPublishedChains(*txn, instanceID, params); !err.IsNone()) {
+        return AOS_ERROR_WRAP(err);
+    }
+
     if (auto err = AppendInstanceChain(*txn, chain, params); !err.IsNone()) {
         return AOS_ERROR_WRAP(err);
     }
 
-    std::vector<nftables::FWRuleHandle> handles;
+    std::vector<nftables::FWListedRule> added;
 
-    if (auto err = txn->Commit(handles); !err.IsNone()) {
+    if (auto err = txn->Commit(added); !err.IsNone()) {
         return AOS_ERROR_WRAP(err);
     }
 
-    if (handles.size() >= cNumInstanceHandles) {
+    // Commit() lists the added rules per chain, not in transaction order. Handles
+    // grow in transaction order, and the instance dispatch rules are the last
+    // cNumInstanceHandles rules of the transaction.
+    std::sort(added.begin(), added.end(), [](const auto& lhs, const auto& rhs) { return lhs.mHandle < rhs.mHandle; });
+
+    {
         std::lock_guard lock {mBatchMutex};
 
-        mInstanceJumps[chain] = {handles.end() - cNumInstanceHandles, handles.end()};
+        if (added.size() >= cNumInstanceHandles) {
+            auto& handles = mInstanceJumps[chain];
+
+            handles.clear();
+
+            for (auto it = added.end() - cNumInstanceHandles; it != added.end(); ++it) {
+                handles.push_back(it->mHandle);
+            }
+        }
+
+        RecordPublishedJumps(added);
     }
 
     return ErrorEnum::eNone;
