@@ -1,0 +1,41 @@
+crun 1.14.3: enable cgroup controllers one at a time when the root write fails with EINVAL
+
+On Linux 5.15, writing "+cpuset" to the root cgroup.subtree_control fails with EINVAL
+while a task that can't change its affinity (PF_NO_SETAFFINITY, e.g. an io_uring SQPOLL
+thread) lives outside the root cgroup. crun 1.14.3 only retries without "+cpu", so
+container creation fails. Enable the controllers one at a time and keep the ones that work.
+Seen on Jetson Linux 36.4 (EAC5000 / Jetson AGX Orin).
+
+--- a/src/libcrun/cgroup-utils.c
++++ b/src/libcrun/cgroup-utils.c
+@@ -883,12 +883,26 @@
+   ret = write_controller_file ("", controllers_to_enable, err);
+   if (UNLIKELY (ret < 0))
+     {
+-      /* Enabling +cpu when there are realtime processes fail with EINVAL.  */
+-      if ((controllers_to_enable & CGROUP_CPU) && (crun_error_get_errno (err) == EINVAL))
++      /* Some controllers can't be enabled and the write fails with EINVAL: +cpu when there are
++         realtime processes, +cpuset when a task that can't change its affinity (e.g. an io_uring
++         SQPOLL thread on Linux 5.15) lives outside the root cgroup.  Enable them one at a time
++         and keep the ones that work.  */
++      if (crun_error_get_errno (err) == EINVAL)
+         {
++          int bit, enabled = 0;
++
+           crun_error_release (err);
+-          controllers_to_enable &= ~CGROUP_CPU;
+-          ret = write_controller_file ("", controllers_to_enable, err);
++          for (bit = 1; bit <= controllers_to_enable; bit <<= 1)
++            {
++              if (! (controllers_to_enable & bit))
++                continue;
++              if (write_controller_file ("", bit, err) >= 0)
++                enabled |= bit;
++              else
++                crun_error_release (err);
++            }
++          controllers_to_enable = enabled;
++          ret = 0;
+         }
+       if (UNLIKELY (ret < 0))
+         return ret;

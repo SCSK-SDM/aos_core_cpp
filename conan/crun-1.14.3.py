@@ -3,6 +3,8 @@ from conan.tools.gnu import Autotools, AutotoolsToolchain
 from conan.tools.scm import Git
 from conan.tools.layout import basic_layout
 from conan.tools.env import VirtualBuildEnv
+from conan.tools.files import patch
+import os
 
 
 class Crun(ConanFile):
@@ -10,6 +12,7 @@ class Crun(ConanFile):
     revision = "1.14.3"
     version = "1.14.3"
     settings = "os", "compiler", "build_type", "arch"
+    exports = "patches/crun-1.14.3-*.patch"
 
     def layout(self):
         basic_layout(self)
@@ -18,6 +21,11 @@ class Crun(ConanFile):
         git = Git(self)
         clone_args = ["--branch", self.revision, "--recurse-submodules", "--depth", "1"]
         git.clone("https://github.com/containers/crun.git", args=clone_args, target=self.source_folder)
+
+        # Linux 5.15 で +cpuset が EINVAL になると、コンテナを作れない不具合の直し（パッチの先頭に説明）
+        for name in sorted(os.listdir(os.path.join(self.recipe_folder, "patches"))):
+            if name.startswith("crun-1.14.3-") and name.endswith(".patch"):
+                patch(self, patch_file=os.path.join(self.recipe_folder, "patches", name), strip=1)
 
     def generate(self):
         env = VirtualBuildEnv(self)
